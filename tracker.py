@@ -2,64 +2,93 @@ import os
 import requests
 from datetime import datetime
 
-# --- CONFIGURATION ---
+# ==========================================
+# 1. CONFIGURATION & ENVIRONMENT VARIABLES
+# ==========================================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-AMADEUS_API_KEY = os.getenv("AMADEUS_API_KEY")
-AMADEUS_API_SECRET = os.getenv("AMADEUS_API_SECRET")
+SERPAPI_KEY = os.getenv("SERPAPI_KEY")
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY")
 
-# Target Constraints
-MAX_FLIGHT_PRICE = 175  # USD
-MAX_HOTEL_NIGHTLY = 100 # USD
-ORIGIN_AIRPORT = "SFO"   # Replace with your local airport code
+# Customize your target criteria here
+MAX_FLIGHT_PRICE = 200    # Maximum flight price in USD
+MAX_HOTEL_NIGHTLY = 100   # Maximum hotel price in USD per stay/night
+ORIGIN_AIRPORT = "LAX"     # Replace with your local airport code (e.g. JFK, ORD, SFO)
 DESTINATION_AIRPORT = "LAS"
 
+# Example travel dates (YYYY-MM-DD)
+DEP_DATE = "2026-10-15"
+RET_DATE = "2026-10-18"
+
+
+# ==========================================
+# 2. TELEGRAM NOTIFIER FUNCTION
+# ==========================================
 def send_telegram_alert(message):
+    """Sends a formatted message to your personal Telegram chat."""
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
-    requests.post(url, json=payload)
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "Markdown"
+    }
+    try:
+        response = requests.post(url, json=payload)
+        response.raise_for_status()
+        print("Telegram alert sent successfully!")
+    except Exception as e:
+        print(f"Error sending Telegram message: {e}")
 
-def get_amadeus_token():
-    auth_url = "https://test.api.amadeus.com/v1/security/oauth2/token"
-    res = requests.post(auth_url, data={
-        "grant_type": "client_credentials",
-        "client_id": AMADEUS_API_KEY,
-        "client_secret": AMADEUS_API_SECRET
-    })
-    return res.json().get("access_token")
 
-def check_flights(token, departure_date, return_date):
-    url = "https://test.api.amadeus.com/v2/shopping/flight-offers"
-    headers = {"Authorization": f"Bearer {token}"}
+# ==========================================
+# 3. SERPAPI (GOOGLE FLIGHTS) SEARCH
+# ==========================================
+def check_flights_serpapi(departure_date, return_date):
+    """Fetches flight deals using SerpAPI Google Flights engine."""
+    url = "https://serpapi.com/search.json"
     params = {
-        "originLocationCode": ORIGIN_AIRPORT,
-        "destinationLocationCode": DESTINATION_AIRPORT,
-        "departureDate": departure_date,
-        "returnDate": return_date,
-        "adults": 1,
-        "max": 5,
-        "currencyCode": "USD"
+        "engine": "google_flights",
+        "departure_id": ORIGIN_AIRPORT,
+        "arrival_id": DESTINATION_AIRPORT,
+        "outbound_date": departure_date,
+        "return_date": return_date,
+        "currency": "USD",
+        "hl": "en",
+        "api_key": SERPAPI_KEY
     }
     
-    response = requests.get(url, headers=headers, params=params).json()
     deals = []
-    
-    if "data" in response:
-        for offer in response["data"]:
-            price = float(offer["price"]["grandTotal"])
-            if price <= MAX_FLIGHT_PRICE:
-                deals.append(f"✈️ **Flight Deal:** ${price:.2f} ({ORIGIN_AIRPORT} ↔ LAS)")
+    try:
+        res = requests.get(url, params=params).json()
+        
+        # Combine best flights and other available flight options
+        flights_list = res.get("best_flights", []) + res.get("other_flights", [])
+        
+        for flight_option in flights_list:
+            price = flight_option.get("price")
+            if price and price <= MAX_FLIGHT_PRICE:
+                # Get the airline name of the first leg
+                airline = flight_option["flights"][0].get("airline", "Airline")
+                deals.append(f"✈️ **Flight Deal:** ${price} via {airline} ({ORIGIN_AIRPORT} ↔ LAS)")
+                
+    except Exception as e:
+        print(f"Error fetching flight data via SerpAPI: {e}")
+        
     return deals
 
+
+# ==========================================
+# 4. RAPIDAPI (BOOKING.COM STRIP HOTELS) SEARCH
+# ==========================================
 def check_strip_hotels(checkin_date, checkout_date):
-    # Using RapidAPI Booking.com endpoint filtered for Las Vegas Strip
+    """Fetches 3-to-5 star hotel deals on the Las Vegas Strip via RapidAPI."""
     url = "https://booking-com.p.rapidapi.com/v1/hotels/search"
     headers = {
         "X-RapidAPI-Key": RAPIDAPI_KEY,
         "X-RapidAPI-Host": "booking-com.p.rapidapi.com"
     }
-    # Las Vegas Strip Dest ID is roughly -2639999 or filter by landmark
+    
+    # Dest ID -2639999 corresponds to Las Vegas
     params = {
         "dest_id": "-2639999",
         "dest_type": "city",
@@ -68,39 +97,47 @@ def check_strip_hotels(checkin_date, checkout_date):
         "room_number": "1",
         "adults_number": "1",
         "order_by": "price",
-        "categories_filter_ids": "class::3,class::4,class::5", # 3 to 5 stars
+        "categories_filter_ids": "class::3,class::4,class::5", # 3, 4, or 5-star hotels
         "filter_by_currency": "USD"
     }
     
-    response = requests.get(url, headers=headers, params=params).json()
     deals = []
-    
-    if "result" in response:
-        for hotel in response["result"][:5]:
-            # Simple check to ensure property is near the Strip
-            name = hotel.get("hotel_name", "")
-            price = hotel.get("min_total_price", 9999)
-            if price <= MAX_HOTEL_NIGHTLY:
-                deals.append(f"🏨 **Strip Hotel:** {name} - ${price:.2f}/night")
+    try:
+        res = requests.get(url, headers=headers, params=params).json()
+        
+        if "result" in res:
+            for hotel in res["result"][:8]: # Check top 8 cheapest results
+                name = hotel.get("hotel_name", "Unknown Hotel")
+                price = hotel.get("min_total_price", 9999)
+                
+                if price <= MAX_HOTEL_NIGHTLY:
+                    deals.append(f"🏨 **Strip Hotel:** {name} — ${price:.2f} total")
+                    
+    except Exception as e:
+        print(f"Error fetching hotel data via RapidAPI: {e}")
+        
     return deals
 
-def run_bot():
-    token = get_amadeus_token()
+
+# ==========================================
+# 5. MAIN BOT EXECUTION
+# ==========================================
+def main():
+    print(f"Checking deals for {DEP_DATE} to {RET_DATE}...")
     
-    # Target travel window example
-    dep_date = "2026-10-15"
-    ret_date = "2026-10-18"
-    
-    flight_deals = check_flights(token, dep_date, ret_date)
-    hotel_deals = check_strip_hotels(dep_date, ret_date)
+    flight_deals = check_flights_serpapi(DEP_DATE, RET_DATE)
+    hotel_deals = check_strip_hotels(DEP_DATE, RET_DATE)
     
     all_deals = flight_deals + hotel_deals
     
     if all_deals:
-        alert_msg = f"🎰 **Vegas Deal Alert ({dep_date} to {ret_date})** 🎰\n\n" + "\n".join(all_deals)
+        alert_msg = (
+            f"🎰 **Vegas Deal Alert ({DEP_DATE} to {RET_DATE})** 🎰\n\n"
+            + "\n".join(all_deals)
+        )
         send_telegram_alert(alert_msg)
     else:
-        print("No deals matching criteria found today.")
+        print("No deals found below threshold prices today.")
 
 if __name__ == "__main__":
-    run_bot()
+    main()
